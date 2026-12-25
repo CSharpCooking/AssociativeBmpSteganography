@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using AssociativeProtection;
-using BitVectorLib;
 
 namespace AssociativeBmp;
 
@@ -9,14 +8,15 @@ namespace AssociativeBmp;
 /// младших битов изображения: в ней правятся только несовпавшие позиции маски.
 /// </summary>
 /// <remarks>
-/// Формат совместим с AssocStegoBmp.linq: длина сообщения (4 байта, big-endian) и
-/// сообщение; на полубайт отводится столько носителей, сколько битов в эталоне.
+/// Запись: длина сообщения (4 байта, big-endian) и сообщение. На символ отводится столько
+/// носителей, сколько битов в эталоне. При 16 эталонах символ равен полубайту и формат
+/// совместим с AssocStegoBmp.linq, при 256 эталонах символ равен байту.
 /// </remarks>
 public sealed class AssocStegoBmp
 {
     private const int HeaderLength = 4;
 
-    private readonly int _etalonLength;
+    private readonly int _etalonLength, _symbolsPerByte;
     private readonly (int Position, int Bit)[][] _masks;
 
     public AssocStegoBmp(AssociativeCodec codec)
@@ -24,20 +24,21 @@ public sealed class AssocStegoBmp
         if (!codec.HasKey)
             throw new ArgumentException("У кодека нет ключа (масок).", nameof(codec));
         _etalonLength = codec.EtalonLength;
+        _symbolsPerByte = codec.SymbolsPerByte;
         _masks = codec.MaskUnitPositions.Select((positions, i) =>
-        {
-            var etalon = new BitVector(HexEtalons.All[i]);
-            return positions.Select(p => (p, etalon.GetBit(p) ? 1 : 0)).ToArray();
-        }).ToArray();
+            positions.Select(p => (p, codec.GetEtalonBit(i, p) ? 1 : 0)).ToArray()).ToArray();
     }
 
     /// <summary>Наибольшая длина сообщения в байтах.</summary>
-    public static int Capacity(int carrierCount, int etalonLength) =>
-        Math.Max(0, carrierCount / (2 * etalonLength) - HeaderLength);
+    public static int Capacity(int carrierCount, AssociativeCodec codec) =>
+        Capacity(carrierCount, codec.SymbolsPerByte * codec.EtalonLength);
+
+    private static int Capacity(int carrierCount, int carriersPerByte) =>
+        Math.Max(0, carrierCount / carriersPerByte - HeaderLength);
 
     public void Embed(BmpPixelCarrier carrier, ReadOnlySpan<byte> message)
     {
-        int capacity = Capacity(carrier.CarrierCount, _etalonLength);
+        int capacity = Capacity(carrier.CarrierCount, _symbolsPerByte * _etalonLength);
         if (message.Length > capacity)
             throw new InvalidOperationException(
                 $"Не хватает носителей: сообщение {message.Length} байт, максимум для изображения {capacity} байт.");
@@ -53,8 +54,8 @@ public sealed class AssocStegoBmp
     public bool TryExtract(BmpPixelCarrier carrier, out byte[] message)
     {
         message = [];
-        int capacity = Capacity(carrier.CarrierCount, _etalonLength);
-        if (carrier.CarrierCount < HeaderLength * 2 * _etalonLength)
+        int capacity = Capacity(carrier.CarrierCount, _symbolsPerByte * _etalonLength);
+        if (carrier.CarrierCount < HeaderLength * _symbolsPerByte * _etalonLength)
             return false;
 
         int position = 0;
@@ -76,14 +77,21 @@ public sealed class AssocStegoBmp
     {
         foreach (byte value in data)
         {
-            WriteNibble(carrier, value >> 4, ref start);
-            WriteNibble(carrier, value & 0x0F, ref start);
+            if (_symbolsPerByte == 2)
+            {
+                WriteSymbol(carrier, value >> 4, ref start);
+                WriteSymbol(carrier, value & 0x0F, ref start);
+            }
+            else
+            {
+                WriteSymbol(carrier, value, ref start);
+            }
         }
     }
 
-    private void WriteNibble(BmpPixelCarrier carrier, int nibble, ref int start)
+    private void WriteSymbol(BmpPixelCarrier carrier, int symbol, ref int start)
     {
-        foreach (var (position, bit) in _masks[nibble])
+        foreach (var (position, bit) in _masks[symbol])
             carrier.SetBit(start + position, bit);
         start += _etalonLength;
     }
@@ -92,7 +100,8 @@ public sealed class AssocStegoBmp
     {
         for (int i = 0; i < data.Length; i++)
         {
-            int high = ReadNibble(carrier, ref start), low = ReadNibble(carrier, ref start);
+            int high = _symbolsPerByte == 2 ? ReadSymbol(carrier, ref start) : 0;
+            int low = ReadSymbol(carrier, ref start);
             if (high < 0 || low < 0)
                 return false;
             data[i] = (byte)((high << 4) | low);
@@ -100,7 +109,7 @@ public sealed class AssocStegoBmp
         return true;
     }
 
-    private int ReadNibble(BmpPixelCarrier carrier, ref int start)
+    private int ReadSymbol(BmpPixelCarrier carrier, ref int start)
     {
         int offset = start;
         start += _etalonLength;

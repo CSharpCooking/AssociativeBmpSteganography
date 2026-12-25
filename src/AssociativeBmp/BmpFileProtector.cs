@@ -24,8 +24,8 @@ public static class BmpFileProtector
     private const int PrefixLength = 3; // признак сжатия (1), длина имени (2)
 
     /// <summary>Сколько байт (имя и данные после сжатия) помещается в изображение.</summary>
-    public static int Capacity(int carrierCount) =>
-        Math.Max(0, AssocStegoBmp.Capacity(carrierCount, HexEtalons.All[0].Length) - NonceLength - PrefixLength - MacLength);
+    public static int Capacity(int carrierCount, AssociativeCodec codec) =>
+        Math.Max(0, AssocStegoBmp.Capacity(carrierCount, codec) - NonceLength - PrefixLength - MacLength);
 
     public static EmbedResult Embed(byte[] bmp, HiddenFile file, ProtectionKey key, CarrierMode mode = CarrierMode.Matching)
     {
@@ -38,7 +38,7 @@ public static class BmpFileProtector
         var data = compressed ? packed : file.Data;
 
         var carrier = new BmpPixelCarrier(bmp, CarrierPassword(key), mode);
-        int capacity = Capacity(carrier.CarrierCount);
+        int capacity = Capacity(carrier.CarrierCount, key.Codec);
         long needed = (long)name.Length + data.Length;
         if (needed > capacity)
             throw new InvalidOperationException(

@@ -37,7 +37,13 @@ static int Run(string[] args)
             var path = Option("key");
             if (File.Exists(path))
                 throw new ArgumentException($"Файл уже существует: {path}. Без старого ключа скрытые данные не раскрыть.");
-            ProtectionKeyFile.FromKey(ProtectionKey.Create(), password).Save(path);
+            var alphabet = options.GetValueOrDefault("etalons", "16") switch
+            {
+                "16" => AssociativeCodec.Hex16,
+                "256" => AssociativeCodec.Byte256,
+                var other => throw new ArgumentException($"Число эталонов: 16 или 256, а не {other}."),
+            };
+            ProtectionKeyFile.FromKey(ProtectionKey.Create(alphabet), password).Save(path);
             Console.WriteLine(string.IsNullOrEmpty(password)
                 ? $"Ключ сохранён без пароля: {path}. Чтобы зашифровать его, задайте {PasswordEnv}."
                 : $"Ключ сохранён и зашифрован паролем: {path}");
@@ -47,7 +53,12 @@ static int Run(string[] args)
         {
             var image = new BmpPixelCarrier(File.ReadAllBytes(Option("in")), "");
             Console.WriteLine($"{image.Width}x{image.Height}. Носителей: {image.CarrierCount}. " +
-                              $"Вместимость: {BmpFileProtector.Capacity(image.CarrierCount)} байт (имя и данные после сжатия).");
+                              "Вместимость (имя и данные после сжатия):");
+            foreach (var alphabet in new[] { AssociativeCodec.Hex16, AssociativeCodec.Byte256 })
+            {
+                var codec = AssociativeCodec.ForAlphabet(alphabet);
+                Console.WriteLine($"  {codec.EtalonCount} эталонов: {BmpFileProtector.Capacity(image.CarrierCount, codec)} байт");
+            }
             return 0;
         }
         case "embed":
@@ -99,7 +110,7 @@ static int Usage()
     Console.WriteLine("""
         Ассоциативная защита файлов с внедрением в BMP
 
-          keygen  --key secret.key.json
+          keygen  --key secret.key.json [--etalons 16|256]
           info    --in cover.bmp
           embed   --key secret.key.json --in cover.bmp --data secret.txt --out stego.bmp [--mode matching|replacement]
           extract --key secret.key.json --in stego.bmp --out restored.txt

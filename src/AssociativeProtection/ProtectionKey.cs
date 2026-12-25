@@ -4,7 +4,7 @@ using System.Text;
 namespace AssociativeProtection;
 
 /// <summary>
-/// Полный ключ защиты: маски ассоциативного кодека (эталоны 0..F) и 256-битный
+/// Полный ключ защиты: маски ассоциативного кодека (16 или 256 эталонов) и 256-битный
 /// секрет, из которого через HKDF-SHA256 выводятся два независимых подключа:
 /// ключ гаммы AES-256-CTR и ключ HMAC-SHA256 для контроля целостности.
 /// </summary>
@@ -59,9 +59,9 @@ public sealed class ProtectionKey
     public ReadOnlySpan<byte> Secret => _secret;
 
     /// <summary>Создаёт новый ключ: дихотомические маски и случайный секрет (CSPRNG).</summary>
-    public static ProtectionKey Create()
+    public static ProtectionKey Create(string alphabet = AssociativeCodec.Hex16)
     {
-        var codec = new AssociativeCodec();
+        var codec = AssociativeCodec.ForAlphabet(alphabet);
         codec.CreateKey();
         return new ProtectionKey(codec, RandomNumberGenerator.GetBytes(SecretLength));
     }

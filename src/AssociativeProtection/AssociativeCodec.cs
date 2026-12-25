@@ -4,8 +4,8 @@ using BitVectorLib;
 namespace AssociativeProtection;
 
 /// <summary>
-/// Ассоциативная защита на шестнадцатеричных кодовых представлениях.
-/// Байт делится на два полубайта (0..F); каждый полубайт скрывается в отдельном
+/// Ассоциативная защита на 16 или 256 эталонах. При 16 эталонах байт делится на два
+/// полубайта (0..F), при 256 кодируется целиком; каждый символ скрывается в отдельном
 /// контейнере: случайный контейнер (CSPRNG) перезаписывается битами эталона
 /// цифры в позициях маски-ключа этой цифры.
 /// </summary>
@@ -34,12 +34,23 @@ public sealed class AssociativeCodec
     /// <summary>Байт контейнера, затронутый маской: индекс, биты маски и биты эталона под маской.</summary>
     private readonly record struct MaskByte(int Index, byte Mask, byte Value);
 
+    public const string Hex16 = "hex16";
+    public const string Byte256 = "byte256";
+
     public AssociativeCodec() : this(HexEtalons.All) { }
+
+    /// <summary>Кодек для набора эталонов <see cref="Hex16"/> или <see cref="Byte256"/>.</summary>
+    public static AssociativeCodec ForAlphabet(string alphabet) => alphabet switch
+    {
+        Hex16 => new AssociativeCodec(HexEtalons.All),
+        Byte256 => new AssociativeCodec(ByteEtalons.All),
+        _ => throw new InvalidDataException($"Неизвестный набор эталонов: {alphabet}."),
+    };
 
     public AssociativeCodec(IReadOnlyList<string> etalons)
     {
-        if (etalons is null || etalons.Count < 2)
-            throw new ArgumentException("Нужно не менее двух эталонов.", nameof(etalons));
+        if (etalons is null || etalons.Count is not (16 or 256))
+            throw new ArgumentException("Нужно 16 или 256 эталонов.", nameof(etalons));
 
         _etalonLength = etalons[0].Length;
         if (etalons.Any(s => s is null || s.Length != _etalonLength))
@@ -53,12 +64,19 @@ public sealed class AssociativeCodec
 
     public int EtalonCount => _etalons.Length;
     public int EtalonLength => _etalonLength;
+    public string Alphabet => EtalonCount == 16 ? Hex16 : Byte256;
 
-    /// <summary>Длина одного контейнера (полубайта) в байтах.</summary>
+    /// <summary>Сколько эталонов (и контейнеров) приходится на один байт данных.</summary>
+    public int SymbolsPerByte => EtalonCount == 16 ? 2 : 1;
+
+    /// <summary>Значение бита эталона в указанной позиции.</summary>
+    public bool GetEtalonBit(int etalon, int position) => _etalons[etalon].GetBit(position);
+
+    /// <summary>Длина одного контейнера (символа) в байтах.</summary>
     public int ContainerByteLength => (_etalonLength + 7) >> 3;
 
     /// <summary>Сколько байт занимает один скрытый байт исходных данных.</summary>
-    public int HiddenByteLength => ContainerByteLength * 2;
+    public int HiddenByteLength => ContainerByteLength * SymbolsPerByte;
 
     /// <summary>SHA-256 набора эталонов; хранится в файле ключа для проверки совместимости.</summary>
     public string EtalonsFingerprint { get; }
@@ -138,7 +156,7 @@ public sealed class AssociativeCodec
         return -1;
     }
 
-    /// <summary>Скрывает байт в двух контейнерах: старший полубайт, затем младший.</summary>
+    /// <summary>Скрывает байт: при 16 эталонах старший полубайт, затем младший.</summary>
     public void HideByte(byte value, Span<byte> destination)
     {
         if (destination.Length < HiddenByteLength)
@@ -150,7 +168,7 @@ public sealed class AssociativeCodec
 
     /// <summary>
     /// Скрывает последовательность байтов: каждый байт занимает <see cref="HiddenByteLength"/>
-    /// байт результата (старший полубайт, затем младший).
+    /// байт результата.
     /// </summary>
     public void Hide(ReadOnlySpan<byte> data, Span<byte> destination)
     {
@@ -164,6 +182,11 @@ public sealed class AssociativeCodec
         for (int i = 0; i < data.Length; i++)
         {
             var container = output.Slice(i * HiddenByteLength, HiddenByteLength);
+            if (SymbolsPerByte == 1)
+            {
+                Embed(masks[data[i]], container);
+                continue;
+            }
             Embed(masks[data[i] >> 4], container[..len]);
             Embed(masks[data[i] & 0x0F], container[len..]);
         }
@@ -187,8 +210,8 @@ public sealed class AssociativeCodec
         for (int i = 0, n = hidden.Length / HiddenByteLength; i < n; i++)
         {
             var container = hidden.Slice(i * HiddenByteLength, HiddenByteLength);
-            int hi = Recognize(masks, container[..len]);
-            int lo = Recognize(masks, container[len..]);
+            int hi = SymbolsPerByte == 1 ? 0 : Recognize(masks, container[..len]);
+            int lo = Recognize(masks, SymbolsPerByte == 1 ? container : container[len..]);
             if (hi < 0 || lo < 0)
                 return false;
             destination[i] = (byte)((hi << 4) | lo);

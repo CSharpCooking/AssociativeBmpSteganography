@@ -6,7 +6,7 @@ using System.Text.Json.Serialization;
 namespace AssociativeProtection;
 
 /// <summary>
-/// Файл ключа: позиции единичных битов масок для каждого эталона 0..F,
+/// Файл ключа: позиции единичных битов масок для каждого эталона,
 /// отпечаток набора эталонов и 256-битный секрет (Base64), из которого выводятся
 /// ключ гаммы и ключ HMAC. Маски и секрет можно зашифровать паролем.
 /// </summary>
@@ -27,7 +27,7 @@ public sealed class ProtectionKeyFile
     public const string CipherName = "AES-256-GCM";
 
     public int Version { get; set; } = CurrentVersion;
-    public string Alphabet { get; set; } = "hex16";
+    public string Alphabet { get; set; } = AssociativeCodec.Hex16;
     public int EtalonLength { get; set; }
     public string EtalonsSha256 { get; set; } = "";
 
@@ -57,6 +57,7 @@ public sealed class ProtectionKeyFile
     /// <summary>Файл ключа без пароля.</summary>
     public static ProtectionKeyFile FromKey(ProtectionKey key) => new()
     {
+        Alphabet = key.Codec.Alphabet,
         EtalonLength = key.Codec.EtalonLength,
         EtalonsSha256 = key.Codec.EtalonsFingerprint,
         Masks = key.Codec.MaskUnitPositions.Select(m => m.ToArray()).ToArray(),
@@ -72,7 +73,7 @@ public sealed class ProtectionKeyFile
         return file;
     }
 
-    /// <summary>Создаёт ключ: кодек с эталонами 0..F, маски и секрет из этого файла.</summary>
+    /// <summary>Создаёт ключ: кодек с нужным набором эталонов, маски и секрет из этого файла.</summary>
     public ProtectionKey ToKey(string? password = null)
     {
         if (Version == 1)
@@ -82,7 +83,7 @@ public sealed class ProtectionKeyFile
         if (Version != 2 && Version != CurrentVersion)
             throw new InvalidDataException($"Неподдерживаемая версия ключа: {Version}.");
 
-        var codec = new AssociativeCodec();
+        var codec = AssociativeCodec.ForAlphabet(Alphabet);
         if (EtalonLength != codec.EtalonLength ||
             !string.Equals(EtalonsSha256, codec.EtalonsFingerprint, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Ключ создан для другого набора эталонов.");

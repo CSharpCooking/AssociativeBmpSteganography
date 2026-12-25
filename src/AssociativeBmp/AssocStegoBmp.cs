@@ -1,0 +1,109 @@
+using System.Buffers.Binary;
+using AssociativeProtection;
+using BitVectorLib;
+
+namespace AssociativeBmp;
+
+/// <summary>
+/// Ассоциативное встраивание байтов в BMP. Контейнером служит собственная плоскость
+/// младших битов изображения: в ней правятся только несовпавшие позиции маски.
+/// </summary>
+/// <remarks>
+/// Формат совместим с AssocStegoBmp.linq: длина сообщения (4 байта, big-endian) и
+/// сообщение; на полубайт отводится столько носителей, сколько битов в эталоне.
+/// </remarks>
+public sealed class AssocStegoBmp
+{
+    private const int HeaderLength = 4;
+
+    private readonly int _etalonLength;
+    private readonly (int Position, int Bit)[][] _masks;
+
+    public AssocStegoBmp(AssociativeCodec codec)
+    {
+        if (!codec.HasKey)
+            throw new ArgumentException("У кодека нет ключа (масок).", nameof(codec));
+        _etalonLength = codec.EtalonLength;
+        _masks = codec.MaskUnitPositions.Select((positions, i) =>
+        {
+            var etalon = new BitVector(HexEtalons.All[i]);
+            return positions.Select(p => (p, etalon.GetBit(p) ? 1 : 0)).ToArray();
+        }).ToArray();
+    }
+
+    /// <summary>Наибольшая длина сообщения в байтах.</summary>
+    public static int Capacity(int carrierCount, int etalonLength) =>
+        Math.Max(0, carrierCount / (2 * etalonLength) - HeaderLength);
+
+    public void Embed(BmpPixelCarrier carrier, ReadOnlySpan<byte> message)
+    {
+        int capacity = Capacity(carrier.CarrierCount, _etalonLength);
+        if (message.Length > capacity)
+            throw new InvalidOperationException(
+                $"Не хватает носителей: сообщение {message.Length} байт, максимум для изображения {capacity} байт.");
+
+        Span<byte> header = stackalloc byte[HeaderLength];
+        BinaryPrimitives.WriteInt32BigEndian(header, message.Length);
+        int position = 0;
+        Write(carrier, header, ref position);
+        Write(carrier, message, ref position);
+    }
+
+    /// <summary>Читает сообщение; false, если ключ не подходит или сообщения нет.</summary>
+    public bool TryExtract(BmpPixelCarrier carrier, out byte[] message)
+    {
+        message = [];
+        int capacity = Capacity(carrier.CarrierCount, _etalonLength);
+        if (carrier.CarrierCount < HeaderLength * 2 * _etalonLength)
+            return false;
+
+        int position = 0;
+        var header = new byte[HeaderLength];
+        if (!TryRead(carrier, header, ref position))
+            return false;
+        uint length = BinaryPrimitives.ReadUInt32BigEndian(header);
+        if (length > capacity)
+            return false;
+
+        var result = new byte[length];
+        if (!TryRead(carrier, result, ref position))
+            return false;
+        message = result;
+        return true;
+    }
+
+    private void Write(BmpPixelCarrier carrier, ReadOnlySpan<byte> data, ref int start)
+    {
+        foreach (byte value in data)
+        {
+            WriteNibble(carrier, value >> 4, ref start);
+            WriteNibble(carrier, value & 0x0F, ref start);
+        }
+    }
+
+    private void WriteNibble(BmpPixelCarrier carrier, int nibble, ref int start)
+    {
+        foreach (var (position, bit) in _masks[nibble])
+            carrier.SetBit(start + position, bit);
+        start += _etalonLength;
+    }
+
+    private bool TryRead(BmpPixelCarrier carrier, byte[] data, ref int start)
+    {
+        for (int i = 0; i < data.Length; i++)
+        {
+            int high = ReadNibble(carrier, ref start), low = ReadNibble(carrier, ref start);
+            if (high < 0 || low < 0)
+                return false;
+            data[i] = (byte)((high << 4) | low);
+        }
+        return true;
+    }
+
+    private int ReadNibble(BmpPixelCarrier carrier, ref int start)
+    {
+        int offset = start;
+        start += _etalonLength;
+        return Array.FindIndex(_masks, mask => mask.All(m => carrier.GetBit(offset + m.Position) == m.Bit));
+    }
+}

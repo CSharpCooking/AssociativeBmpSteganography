@@ -18,14 +18,23 @@
 //
 //  Отличия от варианта для 16 эталонов:
 //    * номер эталона равен байту сообщения, деления на полубайты нет;
-//    * на байт уходит 255 носителей вместо 516, вместимость вдвое больше;
+//    * на байт уходит 255 носителей вместо 516, вместимость почти вдвое больше;
 //    * меняется в среднем 4 бита на байт сообщения (1,57 % занятых носителей);
 //    * маски сохраняются в файл ключа, поэтому данные можно извлечь в другом запуске.
 //      Формат тот же, что у файлов масок из KeyGeneratorRecursively_256.linq.
 //
-//  При 256 эталонах маски покрывают все варианты: любой контейнер соответствует
-//  какому-нибудь байту. Поэтому неверный ключ или пароль обнаруживается только по
-//  недостоверной длине, а повреждённые данные извлекаются с ошибками без предупреждения.
+//  Порядок обхода носителей.
+//    1. Для каждой картинки создаётся случайная соль (16 байт). Она записывается в 5 копиях
+//       в места, которые определяет только хеш масок.
+//    2. Порядок обхода остальных носителей вычисляется из масок, соли и пароля, если он задан.
+//       Поэтому он разный для каждой картинки, даже при том же ключе и той же картинке.
+//    3. В этом порядке идут длина сообщения (тоже 5 копий) и само сообщение.
+//  Каждый байт соли и длины восстанавливается голосованием: ошибки в двух копиях из пяти не мешают.
+//  Если большинства нет, значит, ключ или пароль неверен либо данных в картинке нет.
+//
+//  Само сообщение от искажений защищает только код Рида–Соломона (UseReedSolomon). Без него
+//  повреждённый байт извлекается с ошибкой без предупреждения: при 256 эталонах
+//  любой контейнер соответствует какому-нибудь байту.
 // =============================================================================
 
 // Файлы ищутся и создаются в папке скрипта.
@@ -34,15 +43,18 @@ const string SecretFile = "Секрет.txt";            // что скрыть:
 const string StegoFile = "MonaLisa_stego.bmp";     // картинка со скрытыми данными
 const string RestoredFile = "Извлечено.txt";       // извлечённый файл
 const string KeyFile = "MonaLisa.key.json";        // маски; если файла нет, создаётся новый ключ
-const string Password = "пароль-перестановки-носителей";   // задаёт порядок носителей, замените на свой
+
+// Необязательные настройки.
+const string Password = "";            // пароль в дополнение к файлу ключа; у отправителя и получателя должен совпадать
+const bool UseReedSolomon = false;     // исправление ошибок в сообщении; получатель узнаёт о нём из картинки
 
 const int EtalonCount = 256;
 const int EtalonLength = 255;
 
 void Main()
 {
-	Hide();     // отправитель: нужны CoverFile, SecretFile, KeyFile и Password
-	Reveal();   // получатель: нужны StegoFile, KeyFile и Password
+	Hide();     // отправитель: нужны CoverFile, SecretFile, KeyFile и Password, если он задан
+	Reveal();   // получатель: нужны StegoFile, KeyFile и Password, если он задан
 }
 
 void Hide()
@@ -57,17 +69,19 @@ void Hide()
 		SaveKey(PathOf(KeyFile), aStego.CreateKey());
 
 	byte[] message = File.ReadAllBytes(PathOf(SecretFile));
-	var probe = new BmpPixelCarrier(PathOf(CoverFile), Password);
+	var probe = AssocStegoBmp.Open(PathOf(CoverFile), aStego);
 	new
 	{
 		Изображение = $"{probe.Width}x{probe.Height}",
 		Носителей = probe.CarrierCount,
 		НосителейНаБайт = aStego.etalonLength,
-		ЁмкостьБайт = AssocStegoBmp.Capacity(probe, aStego),
-		СообщениеБайт = message.Length
+		ЁмкостьБайт = AssocStegoBmp.Capacity(probe, aStego, UseReedSolomon),
+		СообщениеБайт = message.Length,
+		Пароль = Password.Length > 0,
+		РидСоломон = UseReedSolomon
 	}.Dump("Контейнер");
 
-	AssocStegoBmp.Embed(PathOf(CoverFile), PathOf(StegoFile), message, aStego, Password);
+	AssocStegoBmp.Embed(PathOf(CoverFile), PathOf(StegoFile), message, aStego, Password, UseReedSolomon);
 	CompareFiles(PathOf(CoverFile), PathOf(StegoFile)).Dump("Отличие от оригинала");
 }
 
@@ -231,7 +245,9 @@ public sealed class BmpPixelCarrier
 {
 	readonly byte[] data;
 	readonly int offBits, width, height, bytesPerPixel, stride;
-	readonly IndexPermutation perm;
+	readonly int serviceCount;
+	readonly IndexPermutation keyOrder;
+	IndexPermutation messageOrder;
 	readonly CarrierMode mode;
 
 	public int CarrierCount { get; }
@@ -239,11 +255,9 @@ public sealed class BmpPixelCarrier
 	public int Width => width;
 	public int Height => height;
 
-	public BmpPixelCarrier(string bmpPath, string password,
-						   CarrierMode mode = CarrierMode.Matching)
-		: this(File.ReadAllBytes(bmpPath), password, mode) { }
-
-	public BmpPixelCarrier(byte[] fileBytes, string password,
+	/// <param name="keyHash">Хеш масок: определяет места первых serviceCount носителей.</param>
+	/// <param name="serviceCount">Сколько первых носителей доступно до вызова SetMessageOrder.</param>
+	public BmpPixelCarrier(byte[] fileBytes, string keyHash, int serviceCount,
 						   CarrierMode mode = CarrierMode.Matching)
 	{
 		data = fileBytes;
@@ -278,12 +292,19 @@ public sealed class BmpPixelCarrier
 			throw new InvalidDataException("Файл усечён: массив пикселей короче объявленного.");
 
 		CarrierCount = checked(width * height * 3);   // по три цветовых байта на пиксель
-		perm = new IndexPermutation(CarrierCount, password);
+		this.serviceCount = serviceCount;
+		keyOrder = new IndexPermutation(CarrierCount, keyHash);
 	}
+
+	/// <summary>Задаёт порядок всех носителей после служебных. Служебные он не затрагивает.</summary>
+	public void SetMessageOrder(string secret, byte[] salt) =>
+		messageOrder = new IndexPermutation(CarrierCount - serviceCount, secret, salt);
 
 	int OffsetOf(int index)
 	{
-		int f = perm.Map(index);
+		if (index >= serviceCount)
+			index = serviceCount + messageOrder.Map(index - serviceCount);
+		int f = keyOrder.Map(index);
 		int pixel = f / 3, channel = f % 3;
 		int row = pixel / width, col = pixel % width;
 		return offBits + row * stride + col * bytesPerPixel + channel;
@@ -323,7 +344,23 @@ public sealed class BmpPixelCarrier
 // -----------------------------------------------------------------------------
 public static class AssocStegoBmp
 {
-	const int HeaderBytes = 4;   // длина полезной нагрузки, big-endian
+	const int Copies = 5;        // копий соли и длины
+	const int SaltBytes = 16;
+	const int HeaderBytes = 4;   // длина сообщения, big-endian; старший бит - признак кода Рида–Соломона
+	const uint ReedSolomonFlag = 0x80000000;
+
+	/// <summary>Открывает картинку; носители под соль определяются только масками.</summary>
+	public static BmpPixelCarrier Open(string path, AssocStego stego, CarrierMode mode = CarrierMode.Matching)
+	{
+		int L = stego.etalonLength;
+		var carrier = new BmpPixelCarrier(File.ReadAllBytes(path), KeyHash(stego), Copies * SaltBytes * L, mode);
+		if (carrier.CarrierCount < Copies * (SaltBytes + HeaderBytes) * L)
+			throw new InvalidOperationException("Изображение слишком мало: в нём не помещаются соль и длина сообщения.");
+		return carrier;
+	}
+
+	static string KeyHash(AssocStego stego) => Convert.ToHexString(SHA256.HashData(
+		Encoding.ASCII.GetBytes(string.Join("|", stego.Key.Select(mask => mask.ToString()[^stego.etalonLength..])))));
 
 	static void SetBufBit(byte[] buf, int bitIndex, bool value)
 	{
@@ -333,40 +370,50 @@ public static class AssocStegoBmp
 		if (value) buf[byteIndex] |= m; else buf[byteIndex] &= (byte)~m;
 	}
 
-	/// <summary>Максимальная длина сообщения в байтах для данного изображения.</summary>
-	public static int Capacity(BmpPixelCarrier carrier, AssocStego stego)
-		=> carrier.CarrierCount / stego.etalonLength - HeaderBytes;
+	/// <summary>Сколько байтов помещается после соли и длины.</summary>
+	static int PayloadCapacity(BmpPixelCarrier carrier, AssocStego stego)
+		=> carrier.CarrierCount / stego.etalonLength - Copies * (SaltBytes + HeaderBytes);
 
-	public static void Embed(string inBmp, string outBmp, byte[] message,
-							 AssocStego stego, string password,
-							 CarrierMode mode = CarrierMode.Matching)
+	/// <summary>Максимальная длина сообщения в байтах для данного изображения.</summary>
+	public static int Capacity(BmpPixelCarrier carrier, AssocStego stego, bool reedSolomon)
 	{
-		var carrier = new BmpPixelCarrier(inBmp, password, mode);
+		int capacity = PayloadCapacity(carrier, stego);
+		return reedSolomon ? ReedSolomon.DataLength(capacity) : capacity;
+	}
+
+	public static void Embed(string inBmp, string outBmp, byte[] message, AssocStego stego,
+							 string password, bool reedSolomon, CarrierMode mode = CarrierMode.Matching)
+	{
+		var carrier = Open(inBmp, stego, mode);
 		int L = stego.etalonLength;
 
-		var payload = new byte[HeaderBytes + message.Length];
-		payload[0] = (byte)(message.Length >> 24);
-		payload[1] = (byte)(message.Length >> 16);
-		payload[2] = (byte)(message.Length >> 8);
-		payload[3] = (byte)message.Length;
-		Buffer.BlockCopy(message, 0, payload, HeaderBytes, message.Length);
-
-		long need = (long)payload.Length * L;
-		if (need > carrier.CarrierCount)
+		int capacity = Capacity(carrier, stego, reedSolomon);
+		if (message.Length > capacity)
 			throw new InvalidOperationException(
-				$"Не хватает носителей: нужно {need}, доступно {carrier.CarrierCount}. " +
-				$"Максимум для этого изображения — {Capacity(carrier, stego)} байт.");
+				$"Сообщение не помещается: {message.Length} байт, максимум для этого изображения {capacity} байт.");
 
 		int pos = 0;
 		var buf = new byte[(L + 7) >> 3];
-		foreach (byte b in payload)
-			EmbedByte(carrier, stego, b, ref pos, buf, L);
+		void Write(byte[] bytes)
+		{
+			foreach (byte b in bytes)
+				EmbedByte(carrier, stego, b, ref pos, buf, L);
+		}
+
+		byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
+		for (int i = 0; i < Copies; i++) Write(salt);
+		carrier.SetMessageOrder(KeyHash(stego) + password, salt);
+
+		uint value = (uint)message.Length | (reedSolomon ? ReedSolomonFlag : 0);
+		byte[] header = { (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value };
+		for (int i = 0; i < Copies; i++) Write(header);
+		Write(reedSolomon ? ReedSolomon.Encode(message) : message);
 
 		carrier.Save(outBmp);
 
 		Console.WriteLine(
 			$"Встроено {message.Length} байт. Задействовано {pos} носителей из {carrier.CarrierCount}, " +
-			$"изменено {carrier.ChangedCount} ({100.0 * carrier.ChangedCount / Math.Max(pos, 1):F2} % " +
+			$"изменено {carrier.ChangedCount} ({100.0 * carrier.ChangedCount / pos:F2} % " +
 			$"задействованных, {100.0 * carrier.ChangedCount / carrier.CarrierCount:F3} % изображения).");
 	}
 
@@ -390,23 +437,50 @@ public static class AssocStegoBmp
 
 	public static byte[] Extract(string stegoBmp, AssocStego stego, string password)
 	{
-		var carrier = new BmpPixelCarrier(stegoBmp, password);
+		var carrier = Open(stegoBmp, stego);
 		int L = stego.etalonLength;
 		int pos = 0;
 		var buf = new byte[(L + 7) >> 3];
+		byte[] Read(int count)
+		{
+			var bytes = new byte[count];
+			for (int i = 0; i < count; i++)
+				bytes[i] = (byte)ExtractByte(carrier, stego, ref pos, buf, L);
+			return bytes;
+		}
 
-		long length = 0;
-		for (int i = 0; i < HeaderBytes; i++)
-			length = (length << 8) | (uint)ExtractByte(carrier, stego, ref pos, buf, L);
+		byte[] salt = Vote(Read(Copies * SaltBytes))
+			?? throw new InvalidOperationException("Соль не найдена: неверный ключ, картинка сильно повреждена или в ней нет данных.");
+		carrier.SetMessageOrder(KeyHash(stego) + password, salt);
 
-		long need = (HeaderBytes + length) * L;
-		if (length < 0 || need > carrier.CarrierCount)
-			throw new InvalidOperationException(
-				"Заголовок содержит недостоверную длину — неверный пароль, ключ или изображение.");
+		byte[] header = Vote(Read(Copies * HeaderBytes))
+			?? throw new InvalidOperationException("Длина сообщения не найдена: неверный пароль или картинка сильно повреждена.");
+		uint value = (uint)(header[0] << 24 | header[1] << 16 | header[2] << 8 | header[3]);
+		bool reedSolomon = (value & ReedSolomonFlag) != 0;
+		uint length = value & ~ReedSolomonFlag;
+		if (length > Capacity(carrier, stego, reedSolomon))
+			throw new InvalidOperationException("Недостоверная длина сообщения: неверный пароль или картинка сильно повреждена.");
 
+		if (!reedSolomon)
+			return Read((int)length);
+
+		byte[] message = ReedSolomon.Decode(Read(ReedSolomon.EncodedLength((int)length)), out int corrected, out int failedBlocks);
+		Console.WriteLine($"Код Рида–Соломона: исправлено байт {corrected}, неисправимых блоков {failedBlocks}.");
+		return message;
+	}
+
+	/// <summary>Восстанавливает данные по копиям, записанным подряд: для каждого байта берётся
+	/// значение, которое совпало в большинстве копий. Если большинства нет, возвращает null.</summary>
+	static byte[] Vote(byte[] copies)
+	{
+		int length = copies.Length / Copies;
 		var result = new byte[length];
 		for (int i = 0; i < length; i++)
-			result[i] = (byte)ExtractByte(carrier, stego, ref pos, buf, L);
+		{
+			var winner = Enumerable.Range(0, Copies).GroupBy(c => copies[c * length + i]).MaxBy(g => g.Count());
+			if (winner.Count() <= Copies / 2) return null;
+			result[i] = winner.Key;
+		}
 		return result;
 	}
 
@@ -422,6 +496,166 @@ public static class AssocStegoBmp
 		if (idx < 0)
 			throw new InvalidOperationException("Байт не распознан: неверный ключ или контейнер повреждён.");
 		return idx;
+	}
+}
+
+// -----------------------------------------------------------------------------
+//  Код Рида–Соломона RS(255, 223) над GF(256), многочлен поля 0x11D, корни a^0..a^31.
+//  К каждым 223 байтам (в последнем блоке их может быть меньше) добавляются 32 проверочных;
+//  в каждом блоке исправляется до 16 испорченных байтов.
+// -----------------------------------------------------------------------------
+public static class ReedSolomon
+{
+	const int DataBytes = 223, ParityBytes = 32, BlockBytes = DataBytes + ParityBytes;
+
+	static readonly byte[] exp = new byte[510];
+	static readonly int[] log = new int[256];
+	static readonly byte[] generator;   // коэффициенты от старшей степени, старший равен 1
+
+	static ReedSolomon()
+	{
+		for (int i = 0, x = 1; i < 255; i++)
+		{
+			exp[i] = exp[i + 255] = (byte)x;
+			log[x] = i;
+			x <<= 1;
+			if (x > 255) x ^= 0x11D;
+		}
+
+		generator = new byte[] { 1 };
+		for (int i = 0; i < ParityBytes; i++)
+		{
+			var next = new byte[generator.Length + 1];
+			for (int j = 0; j < generator.Length; j++)
+			{
+				next[j] ^= generator[j];
+				next[j + 1] ^= Mul(generator[j], exp[i]);
+			}
+			generator = next;
+		}
+	}
+
+	static byte Mul(byte a, byte b) => a == 0 || b == 0 ? (byte)0 : exp[log[a] + log[b]];
+	static byte Div(byte a, byte b) => a == 0 ? (byte)0 : exp[log[a] + 255 - log[b]];
+
+	/// <summary>Длина сообщения вместе с проверочными байтами.</summary>
+	public static int EncodedLength(int length) => length + (length + DataBytes - 1) / DataBytes * ParityBytes;
+
+	/// <summary>Наибольшая длина сообщения, которое после кодирования займёт не больше encodedLength.</summary>
+	public static int DataLength(int encodedLength)
+		=> encodedLength / BlockBytes * DataBytes + Math.Max(0, encodedLength % BlockBytes - ParityBytes);
+
+	public static byte[] Encode(byte[] message)
+	{
+		var result = new List<byte>(EncodedLength(message.Length));
+		foreach (byte[] data in message.Chunk(DataBytes))
+		{
+			// Проверочные байты - остаток от деления data * x^32 на порождающий многочлен.
+			var parity = new byte[ParityBytes];
+			foreach (byte b in data)
+			{
+				byte factor = (byte)(b ^ parity[0]);
+				for (int i = 0; i < ParityBytes; i++)
+					parity[i] = (byte)((i + 1 < ParityBytes ? parity[i + 1] : 0) ^ Mul(generator[i + 1], factor));
+			}
+			result.AddRange(data);
+			result.AddRange(parity);
+		}
+		return result.ToArray();
+	}
+
+	/// <summary>Исправляет ошибки. Блоки, где их слишком много, возвращаются как есть.</summary>
+	public static byte[] Decode(byte[] encoded, out int corrected, out int failedBlocks)
+	{
+		corrected = failedBlocks = 0;
+		var result = new List<byte>(encoded.Length);
+		foreach (byte[] block in encoded.Chunk(BlockBytes))
+		{
+			int errors = CorrectBlock(block);
+			if (errors < 0) failedBlocks++;
+			else corrected += errors;
+			result.AddRange(block.Take(block.Length - ParityBytes));
+		}
+		return result.ToArray();
+	}
+
+	/// <summary>Исправляет блок на месте. Возвращает число ошибок или -1, если исправить нельзя.</summary>
+	static int CorrectBlock(byte[] block)
+	{
+		byte[] syndromes = Syndromes(block);
+		if (syndromes.All(s => s == 0)) return 0;
+
+		// Алгоритм Берлекэмпа–Месси: многочлен локаторов ошибок, коэффициенты от младшей степени.
+		var locator = new byte[ParityBytes + 1];
+		var previous = new byte[ParityBytes + 1];
+		locator[0] = previous[0] = 1;
+		int count = 0, shift = 1;
+		byte previousDiscrepancy = 1;
+		for (int n = 0; n < ParityBytes; n++)
+		{
+			byte discrepancy = 0;
+			for (int i = 0; i <= count; i++)
+				discrepancy ^= Mul(locator[i], syndromes[n - i]);
+			if (discrepancy == 0) { shift++; continue; }
+
+			var saved = (byte[])locator.Clone();
+			byte factor = Div(discrepancy, previousDiscrepancy);
+			for (int i = 0; i + shift <= ParityBytes; i++)
+				locator[i + shift] ^= Mul(factor, previous[i]);
+			if (2 * count <= n)
+			{
+				count = n + 1 - count;
+				previous = saved;
+				previousDiscrepancy = discrepancy;
+				shift = 1;
+			}
+			else shift++;
+		}
+		if (count > ParityBytes / 2) return -1;
+
+		// Многочлен значений ошибок: syndromes * locator mod x^32.
+		var evaluator = new byte[ParityBytes];
+		for (int i = 0; i < ParityBytes; i++)
+			for (int j = 0; j <= i; j++)
+				evaluator[i] ^= Mul(locator[j], syndromes[i - j]);
+
+		// Поиск позиций ошибок (процедура Ченя) и вычисление их значений (алгоритм Форни).
+		var corrections = new List<(int index, byte value)>();
+		for (int power = 0; power < block.Length; power++)
+		{
+			byte inverse = exp[(255 - power) % 255];
+			if (Evaluate(locator, inverse) != 0) continue;
+
+			byte derivative = 0;
+			for (int i = 1; i <= count; i += 2)
+				derivative ^= Mul(locator[i], Power(inverse, i - 1));
+			if (derivative == 0) return -1;
+			byte value = Mul(exp[power], Div(Evaluate(evaluator, inverse), derivative));
+			corrections.Add((block.Length - 1 - power, value));
+		}
+		if (corrections.Count != count) return -1;
+
+		foreach (var (index, value) in corrections) block[index] ^= value;
+		return count;
+	}
+
+	static byte[] Syndromes(byte[] block)
+	{
+		var syndromes = new byte[ParityBytes];
+		for (int i = 0; i < ParityBytes; i++)
+			foreach (byte b in block)
+				syndromes[i] = (byte)(Mul(syndromes[i], exp[i]) ^ b);
+		return syndromes;
+	}
+
+	static byte Power(byte x, int n) => exp[log[x] * n % 255];
+
+	static byte Evaluate(byte[] polynomial, byte x)
+	{
+		byte result = 0;
+		for (int i = polynomial.Length - 1; i >= 0; i--)
+			result = (byte)(Mul(result, x) ^ polynomial[i]);
+		return result;
 	}
 }
 

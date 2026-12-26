@@ -22,4 +22,8 @@
     <ProjectReference Include="..\..\src\AssociativeBmp\AssociativeBmp.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Data\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

@@ -13,21 +13,43 @@ public sealed record HiddenFile(string Name, byte[] Data);
 public sealed record EmbedResult(byte[] Bmp, int CarrierCount, int ChangedCount);
 
 /// <summary>
-/// Скрытие файла в BMP. Сообщение для <see cref="AssocStegoBmp"/>:
-/// Nonce (16) | гамма(признак сжатия, длина имени, имя, данные) | HMAC-SHA256 (32).
-/// Этого слоя в AssocStegoBmp.linq нет. Пароль перестановки выводится из файла ключа.
+/// Скрытие файла в BMP. По порядку в изображение записываются:
+/// <list type="number">
+/// <item>случайная соль (16 байт) в 5 копиях, в места, которые определяет только ключ;</item>
+/// <item>длина сообщения (4 байта) в 5 копиях;</item>
+/// <item>сообщение: гамма(признак сжатия, длина имени, имя, данные) | HMAC-SHA256 (32), при желании с кодом Рида–Соломона.</item>
+/// </list>
 /// </summary>
+/// <remarks>
+/// Порядок обхода носителей для длины и сообщения выводится из ключа и соли, поэтому он разный для каждого
+/// изображения. Каждый байт соли и длины восстанавливается голосованием: ошибки в двух копиях из пяти не мешают.
+/// Соль служит и начальным значением счётчика гаммы. Этого слоя в AssocStegoBmp.linq нет.
+/// </remarks>
 public static class BmpFileProtector
 {
-    private const int NonceLength = KeyedGamma.CounterLength;
+    private const int Copies = 5;
+    private const int SaltLength = KeyedGamma.CounterLength;
+    private const int HeaderLength = 4;
     private const int MacLength = 32;
     private const int PrefixLength = 3; // признак сжатия (1), длина имени (2)
+    private const uint ReedSolomonFlag = 0x80000000; // старший бит длины
 
     /// <summary>Сколько байт (имя и данные после сжатия) помещается в изображение.</summary>
-    public static int Capacity(int carrierCount, AssociativeCodec codec) =>
-        Math.Max(0, AssocStegoBmp.Capacity(carrierCount, codec) - NonceLength - PrefixLength - MacLength);
+    public static int Capacity(int carrierCount, AssociativeCodec codec, bool reedSolomon = false) =>
+        Math.Max(0, MessageCapacity(carrierCount, codec, reedSolomon) - PrefixLength - MacLength);
 
-    public static EmbedResult Embed(byte[] bmp, HiddenFile file, ProtectionKey key, CarrierMode mode = CarrierMode.Matching)
+    /// <summary>Наибольшая длина сообщения вместе с HMAC; отрицательна, если не помещаются соль и длина.</summary>
+    private static int MessageCapacity(int carrierCount, AssociativeCodec codec, bool reedSolomon)
+    {
+        int bytes = carrierCount / CarriersPerByte(codec) - Copies * (SaltLength + HeaderLength);
+        return reedSolomon && bytes > 0 ? ReedSolomon.DataLength(bytes) : bytes;
+    }
+
+    private static int CarriersPerByte(AssociativeCodec codec) => codec.SymbolsPerByte * codec.EtalonLength;
+
+    /// <param name="reedSolomon">Добавить код Рида–Соломона. При извлечении он определяется сам.</param>
+    public static EmbedResult Embed(byte[] bmp, HiddenFile file, ProtectionKey key,
+        CarrierMode mode = CarrierMode.Matching, bool reedSolomon = false)
     {
         var name = Encoding.UTF8.GetBytes(file.Name);
         if (name.Length > ushort.MaxValue)
@@ -37,53 +59,120 @@ public static class BmpFileProtector
         bool compressed = packed.Length < file.Data.Length;
         var data = compressed ? packed : file.Data;
 
-        var carrier = new BmpPixelCarrier(bmp, CarrierPassword(key), mode);
-        int capacity = Capacity(carrier.CarrierCount, key.Codec);
+        var carrier = new BmpPixelCarrier(bmp, OrderPassword(key, "salt"), mode);
+        int capacity = Capacity(carrier.CarrierCount, key.Codec, reedSolomon);
         long needed = (long)name.Length + data.Length;
         if (needed > capacity)
             throw new InvalidOperationException(
                 $"Данные не помещаются: нужно {needed} байт (с именем, после сжатия), вместимость изображения {capacity} байт.");
 
-        var message = new byte[NonceLength + PrefixLength + needed + MacLength];
-        var nonce = message.AsSpan(0, NonceLength);
-        var body = message.AsSpan(NonceLength..^MacLength);
-        RandomNumberGenerator.Fill(nonce);
+        var salt = RandomNumberGenerator.GetBytes(SaltLength);
+        var message = new byte[PrefixLength + needed + MacLength];
+        var body = message.AsSpan(..^MacLength);
         body[0] = (byte)(compressed ? 1 : 0);
         BinaryPrimitives.WriteUInt16LittleEndian(body[1..], (ushort)name.Length);
         name.CopyTo(body[PrefixLength..]);
         data.CopyTo(body[(PrefixLength + name.Length)..]);
-        key.ApplyGamma(nonce, body);
-        Mac(key, "associative-bmp/2 data", message.AsSpan(..^MacLength)).CopyTo(message.AsSpan(^MacLength));
+        key.ApplyGamma(salt, body);
+        Mac(key, DataPurpose, salt, body).CopyTo(message.AsSpan(^MacLength));
 
-        new AssocStegoBmp(key.Codec).Embed(carrier, message);
+        var stego = new AssocStegoBmp(key.Codec);
+        int position = 0;
+        for (int i = 0; i < Copies; i++)
+            stego.Write(carrier, salt, ref position);
+        carrier.SetMessageOrder(position, OrderPassword(key, "message"), salt);
+
+        var header = new byte[HeaderLength];
+        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)message.Length | (reedSolomon ? ReedSolomonFlag : 0));
+        for (int i = 0; i < Copies; i++)
+            stego.Write(carrier, header, ref position);
+        stego.Write(carrier, reedSolomon ? ReedSolomon.Encode(message) : message, ref position);
         return new EmbedResult(carrier.ToArray(), carrier.CarrierCount, carrier.ChangedCount);
     }
 
     /// <exception cref="ProtectionIntegrityException">Данных нет, они изменены или ключ не подходит.</exception>
-    public static HiddenFile Extract(byte[] bmp, ProtectionKey key)
-    {
-        var carrier = new BmpPixelCarrier(bmp, CarrierPassword(key));
-        if (!new AssocStegoBmp(key.Codec).TryExtract(carrier, out var message) ||
-            message.Length < NonceLength + PrefixLength + MacLength ||
-            !CryptographicOperations.FixedTimeEquals(
-                message.AsSpan(^MacLength), Mac(key, "associative-bmp/2 data", message.AsSpan(..^MacLength))))
-            throw new ProtectionIntegrityException(
-                "Скрытые данные не найдены: ключ не подходит, данные повреждены или в изображении ничего нет.");
+    public static HiddenFile Extract(byte[] bmp, ProtectionKey key) =>
+        TryExtract(bmp, key) ?? TryExtractUnsalted(bmp, key) ?? throw new ProtectionIntegrityException(
+            "Скрытые данные не найдены: ключ не подходит, данные повреждены или в изображении ничего нет.");
 
-        var body = message[NonceLength..^MacLength];
-        key.ApplyGamma(message.AsSpan(0, NonceLength), body);
+    private static HiddenFile? TryExtract(byte[] bmp, ProtectionKey key)
+    {
+        var carrier = new BmpPixelCarrier(bmp, OrderPassword(key, "salt"));
+        if (MessageCapacity(carrier.CarrierCount, key.Codec, false) < 0)
+            return null;
+
+        var stego = new AssocStegoBmp(key.Codec);
+        int position = 0;
+        if (Vote(stego.Read(carrier, Copies * SaltLength, ref position)) is not { } salt)
+            return null;
+        carrier.SetMessageOrder(position, OrderPassword(key, "message"), salt);
+        if (Vote(stego.Read(carrier, Copies * HeaderLength, ref position)) is not { } header)
+            return null;
+
+        uint value = BinaryPrimitives.ReadUInt32BigEndian(header);
+        bool reedSolomon = (value & ReedSolomonFlag) != 0;
+        uint length = value & ~ReedSolomonFlag;
+        if (length > MessageCapacity(carrier.CarrierCount, key.Codec, reedSolomon))
+            return null;
+
+        var message = reedSolomon
+            ? ReedSolomon.Decode(stego.Read(carrier, ReedSolomon.EncodedLength((int)length), ref position), out _, out _)
+            : stego.Read(carrier, (int)length, ref position);
+        return Open(key, DataPurpose, salt, message);
+    }
+
+    /// <summary>Читает изображения первой версии программы: без соли, Nonce (16) стоит в начале сообщения.</summary>
+    private static HiddenFile? TryExtractUnsalted(byte[] bmp, ProtectionKey key)
+    {
+        var carrier = new BmpPixelCarrier(bmp, Convert.ToHexString(Mac(key, "associative-bmp/2 carriers", [], [])));
+        return new AssocStegoBmp(key.Codec).TryExtract(carrier, out var message) && message.Length >= SaltLength
+            ? Open(key, "associative-bmp/2 data", message[..SaltLength], message[SaltLength..])
+            : null;
+    }
+
+    /// <summary>Проверяет HMAC, снимает гамму и сжатие; null, если HMAC не сошёлся.</summary>
+    private static HiddenFile? Open(ProtectionKey key, string purpose, byte[] salt, byte[] message)
+    {
+        if (message.Length < PrefixLength + MacLength ||
+            !CryptographicOperations.FixedTimeEquals(
+                message.AsSpan(^MacLength..), Mac(key, purpose, salt, message.AsSpan(..^MacLength))))
+            return null;
+
+        var body = message[..^MacLength];
+        key.ApplyGamma(salt, body);
         int dataStart = PrefixLength + BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(1));
         var data = body[dataStart..];
         return new HiddenFile(Encoding.UTF8.GetString(body[PrefixLength..dataStart]), body[0] == 1 ? Decompress(data) : data);
     }
 
-    private static string CarrierPassword(ProtectionKey key) =>
-        Convert.ToHexString(Mac(key, "associative-bmp/2 carriers", []));
+    /// <summary>
+    /// Восстанавливает данные по копиям, записанным подряд: для каждого байта берётся значение,
+    /// совпавшее в большинстве копий. null, если большинства нет: ключ не подходит или повреждений слишком много.
+    /// </summary>
+    private static byte[]? Vote(byte[] copies)
+    {
+        var result = new byte[copies.Length / Copies];
+        for (int i = 0; i < result.Length; i++)
+        {
+            var winner = Enumerable.Range(0, Copies).GroupBy(c => copies[c * result.Length + i]).MaxBy(g => g.Count())!;
+            if (winner.Count() <= Copies / 2)
+                return null;
+            result[i] = winner.Key;
+        }
+        return result;
+    }
 
-    private static byte[] Mac(ProtectionKey key, string purpose, ReadOnlySpan<byte> data)
+    private const string DataPurpose = "associative-bmp/3 data";
+
+    /// <summary>Из чего выводится порядок обхода: своё значение для соли и для остальных данных.</summary>
+    internal static string OrderPassword(ProtectionKey key, string part) =>
+        Convert.ToHexString(Mac(key, $"associative-bmp/3 {part} order", [], []));
+
+    private static byte[] Mac(ProtectionKey key, string purpose, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> data)
     {
         using var mac = key.CreateMac();
         mac.AppendData(Encoding.ASCII.GetBytes(purpose));
+        mac.AppendData(salt);
         mac.AppendData(data);
         return mac.GetHashAndReset();
     }

@@ -10,4 +10,8 @@
     <ProjectReference Include="..\AssociativeProtection\AssociativeProtection.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AssociativeBmpSteganography.Tests" />
+  </ItemGroup>
+
 </Project>

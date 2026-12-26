@@ -23,6 +23,12 @@
 //    * маски сохраняются в файл ключа, поэтому данные можно извлечь в другом запуске.
 //      Формат тот же, что у файлов масок из KeyGeneratorRecursively_256.linq.
 //
+//  Подробное описание и пример с картинками: AssocStegoBmp_256.md.
+//
+//  Что записывается в картинку, по порядку:
+//    соль (16 байт) x 5 | длина и признак кода Рида–Соломона (4 байта) x 5 | сообщение
+//  Каждый байт занимает 255 носителей. Носитель - младший бит одного байта цвета (B, G или R).
+//
 //  Порядок обхода носителей.
 //    1. Для каждой картинки создаётся случайная соль (16 байт). Она записывается в 5 копиях
 //       в места, которые определяет только хеш масок.
@@ -297,11 +303,17 @@ public sealed class BmpPixelCarrier
 	}
 
 	/// <summary>Задаёт порядок всех носителей после служебных. Служебные он не затрагивает.</summary>
+	/// <remarks>Получатель не может вычислить этот порядок сразу: сначала ему нужна соль, а она сама лежит
+	/// в картинке. Поэтому порядков два. Первый (keyOrder) зависит только от масок, по нему читается соль.
+	/// Второй (messageOrder) зависит ещё от соли и пароля и переставляет оставшиеся номера между собой.
+	/// Обе перестановки взаимно однозначны, поэтому сообщение не может лечь поверх соли.</remarks>
 	public void SetMessageOrder(string secret, byte[] salt) =>
 		messageOrder = new IndexPermutation(CarrierCount - serviceCount, secret, salt);
 
 	int OffsetOf(int index)
 	{
+		// Номера до serviceCount (копии соли) идут прямо в порядок от масок,
+		// остальные сначала переставляются порядком сообщения.
 		if (index >= serviceCount)
 			index = serviceCount + messageOrder.Map(index - serviceCount);
 		int f = keyOrder.Map(index);
@@ -359,6 +371,7 @@ public static class AssocStegoBmp
 		return carrier;
 	}
 
+	/// <summary>Хеш всех масок. Маски секретны, поэтому посторонний не узнает по нему места соли.</summary>
 	static string KeyHash(AssocStego stego) => Convert.ToHexString(SHA256.HashData(
 		Encoding.ASCII.GetBytes(string.Join("|", stego.Key.Select(mask => mask.ToString()[^stego.etalonLength..])))));
 
@@ -400,13 +413,22 @@ public static class AssocStegoBmp
 				EmbedByte(carrier, stego, b, ref pos, buf, L);
 		}
 
+		// 1. Соль. Она новая при каждом вызове, поэтому порядок обхода не повторяется,
+		//    даже если скрывать тот же файл в той же картинке с тем же ключом.
+		//    Копии идут подряд по номерам носителей, но перестановка разбрасывает их по всей картинке.
 		byte[] salt = RandomNumberGenerator.GetBytes(SaltBytes);
 		for (int i = 0; i < Copies; i++) Write(salt);
+
+		// 2. С этого места порядок зависит от масок, соли и пароля. Пустой пароль ничего не меняет в схеме.
 		carrier.SetMessageOrder(KeyHash(stego) + password, salt);
 
+		// 3. Длина. Сообщение короче 2 ГБ, поэтому старший бит длины свободен:
+		//    в нём получатель узнаёт, что сообщение закодировано кодом Рида–Соломона.
 		uint value = (uint)message.Length | (reedSolomon ? ReedSolomonFlag : 0);
 		byte[] header = { (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value };
 		for (int i = 0; i < Copies; i++) Write(header);
+
+		// 4. Само сообщение.
 		Write(reedSolomon ? ReedSolomon.Encode(message) : message);
 
 		carrier.Save(outBmp);
@@ -449,10 +471,15 @@ public static class AssocStegoBmp
 			return bytes;
 		}
 
+		// 1. Соль: читается по порядку, который определяют только маски.
+		//    С чужим ключом копии не совпадут между собой, и голосование не даст большинства.
 		byte[] salt = Vote(Read(Copies * SaltBytes))
 			?? throw new InvalidOperationException("Соль не найдена: неверный ключ, картинка сильно повреждена или в ней нет данных.");
+
+		// 2. Соль и пароль дают порядок остальных носителей.
 		carrier.SetMessageOrder(KeyHash(stego) + password, salt);
 
+		// 3. Длина. Если пароль неверен, порядок другой, и копии длины тоже не совпадут.
 		byte[] header = Vote(Read(Copies * HeaderBytes))
 			?? throw new InvalidOperationException("Длина сообщения не найдена: неверный пароль или картинка сильно повреждена.");
 		uint value = (uint)(header[0] << 24 | header[1] << 16 | header[2] << 8 | header[3]);
@@ -461,6 +488,7 @@ public static class AssocStegoBmp
 		if (length > Capacity(carrier, stego, reedSolomon))
 			throw new InvalidOperationException("Недостоверная длина сообщения: неверный пароль или картинка сильно повреждена.");
 
+		// 4. Сообщение.
 		if (!reedSolomon)
 			return Read((int)length);
 
@@ -470,7 +498,10 @@ public static class AssocStegoBmp
 	}
 
 	/// <summary>Восстанавливает данные по копиям, записанным подряд: для каждого байта берётся
-	/// значение, которое совпало в большинстве копий. Если большинства нет, возвращает null.</summary>
+	/// значение, которое совпало в большинстве копий (не менее 3 из 5). Если большинства нет, возвращает null.</summary>
+	/// <remarks>Байты голосуют независимо, поэтому в каждой копии могут быть испорчены разные байты.
+	/// Случайное совпадение трёх копий из пяти для одного байта имеет вероятность около 1 к 6500,
+	/// а для всех 16 байтов соли практически невозможно: так обнаруживаются неверный ключ и пароль.</remarks>
 	static byte[] Vote(byte[] copies)
 	{
 		int length = copies.Length / Copies;
@@ -502,7 +533,9 @@ public static class AssocStegoBmp
 // -----------------------------------------------------------------------------
 //  Код Рида–Соломона RS(255, 223) над GF(256), многочлен поля 0x11D, корни a^0..a^31.
 //  К каждым 223 байтам (в последнем блоке их может быть меньше) добавляются 32 проверочных;
-//  в каждом блоке исправляется до 16 испорченных байтов.
+//  в каждом блоке исправляется до 16 испорченных байтов, где бы они ни стояли.
+//  Соседние байты блока лежат в далёких местах картинки, поэтому пятно повреждений
+//  распределяется между блоками.
 // -----------------------------------------------------------------------------
 public static class ReedSolomon
 {

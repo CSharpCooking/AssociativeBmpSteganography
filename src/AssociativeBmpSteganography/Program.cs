@@ -57,7 +57,8 @@ static int Run(string[] args)
             foreach (var alphabet in new[] { AssociativeCodec.Hex16, AssociativeCodec.Byte256 })
             {
                 var codec = AssociativeCodec.ForAlphabet(alphabet);
-                Console.WriteLine($"  {codec.EtalonCount} эталонов: {BmpFileProtector.Capacity(image.CarrierCount, codec)} байт");
+                Console.WriteLine($"  {codec.EtalonCount} эталонов: {BmpFileProtector.Capacity(image.CarrierCount, codec)} байт, " +
+                                  $"с кодом Рида–Соломона {BmpFileProtector.Capacity(image.CarrierCount, codec, reedSolomon: true)} байт");
             }
             return 0;
         }
@@ -72,8 +73,14 @@ static int Run(string[] args)
                 "replacement" => CarrierMode.Replacement,
                 var other => throw new ArgumentException($"Неизвестный режим: {other}."),
             };
+            var reedSolomon = options.GetValueOrDefault("reed-solomon", "off") switch
+            {
+                "on" => true,
+                "off" => false,
+                var other => throw new ArgumentException($"Код Рида–Соломона: on или off, а не {other}."),
+            };
             var result = BmpFileProtector.Embed(File.ReadAllBytes(Option("in")),
-                new HiddenFile(Path.GetFileName(data), File.ReadAllBytes(data)), key, mode);
+                new HiddenFile(Path.GetFileName(data), File.ReadAllBytes(data)), key, mode, reedSolomon);
             File.WriteAllBytes(output, result.Bmp);
             Console.WriteLine($"Файл {data} скрыт в изображении {output}. Изменено {result.ChangedCount} байт цвета из " +
                               $"{result.CarrierCount} ({100.0 * result.ChangedCount / result.CarrierCount:F3} %).");
@@ -112,7 +119,8 @@ static int Usage()
 
           keygen  --key secret.key.json [--etalons 16|256]
           info    --in cover.bmp
-          embed   --key secret.key.json --in cover.bmp --data secret.txt --out stego.bmp [--mode matching|replacement]
+          embed   --key secret.key.json --in cover.bmp --data secret.txt --out stego.bmp
+                  [--mode matching|replacement] [--reed-solomon on|off]
           extract --key secret.key.json --in stego.bmp --out restored.txt
 
         Пароль файла ключа (необязательно): переменная ASSOCIATIVE_KEY_PASSWORD.

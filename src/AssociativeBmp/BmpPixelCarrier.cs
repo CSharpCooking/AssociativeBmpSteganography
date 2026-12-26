@@ -26,6 +26,10 @@ public sealed class BmpPixelCarrier
     private readonly IndexPermutation _permutation;
     private readonly CarrierMode _mode;
 
+    // Второй порядок обхода: действует для номеров от _messageStart (см. SetMessageOrder).
+    private int _messageStart = int.MaxValue;
+    private IndexPermutation? _messageOrder;
+
     public int Width { get; }
     public int Height { get; }
     public int CarrierCount { get; }
@@ -69,6 +73,16 @@ public sealed class BmpPixelCarrier
         _permutation = new IndexPermutation(CarrierCount, password);
     }
 
+    /// <summary>
+    /// Задаёт отдельный порядок для носителей с номерами от <paramref name="start"/>. Он переставляет их
+    /// только между собой, поэтому носители с меньшими номерами остаются на месте и не пересекаются с ними.
+    /// </summary>
+    public void SetMessageOrder(int start, string password, byte[] salt)
+    {
+        _messageOrder = new IndexPermutation(CarrierCount - start, password, salt);
+        _messageStart = start;
+    }
+
     public int GetBit(int index) => _data[Offset(index)] & 1;
 
     /// <summary>Задаёт бит носителя; совпадающий бит не трогает.</summary>
@@ -88,6 +102,8 @@ public sealed class BmpPixelCarrier
 
     private int Offset(int index)
     {
+        if (index >= _messageStart)
+            index = _messageStart + _messageOrder!.Map(index - _messageStart);
         int carrier = _permutation.Map(index);
         int pixel = carrier / 3, channel = carrier % 3;
         return _pixelOffset + pixel / Width * _stride + pixel % Width * _bytesPerPixel + channel;

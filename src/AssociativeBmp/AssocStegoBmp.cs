@@ -73,7 +73,8 @@ public sealed class AssocStegoBmp
         return true;
     }
 
-    private void Write(BmpPixelCarrier carrier, ReadOnlySpan<byte> data, ref int start)
+    /// <summary>Записывает байты без длины, начиная с носителя <paramref name="start"/>, и сдвигает его.</summary>
+    internal void Write(BmpPixelCarrier carrier, ReadOnlySpan<byte> data, ref int start)
     {
         foreach (byte value in data)
         {
@@ -94,6 +95,14 @@ public sealed class AssocStegoBmp
         foreach (var (position, bit) in _masks[symbol])
             carrier.SetBit(start + position, bit);
         start += _etalonLength;
+    }
+
+    /// <summary>Читает байты, записанные <see cref="Write"/>. Повреждённый символ читается как другой символ.</summary>
+    internal byte[] Read(BmpPixelCarrier carrier, int count, ref int start)
+    {
+        var data = new byte[count];
+        TryRead(carrier, data, ref start);
+        return data;
     }
 
     private bool TryRead(BmpPixelCarrier carrier, byte[] data, ref int start)

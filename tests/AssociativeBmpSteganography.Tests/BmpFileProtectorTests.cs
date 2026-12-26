@@ -47,10 +47,57 @@ public abstract class BmpFileProtectorTests(string alphabet, int carriersPerByte
     public void Capacity_ExactFitWorks_OneMoreByteFails()
     {
         int capacity = BmpFileProtector.Capacity(300 * 200 * 3, Key.Codec);
-        Assert.Equal(300 * 200 * 3 / carriersPerByte - 4 - 51, capacity);
+        Assert.Equal(300 * 200 * 3 / carriersPerByte - 5 * (16 + 4) - 35, capacity);
         var data = TestBmp.Data(capacity - 1);
         Assert.Equal(data, BmpFileProtector.Extract(BmpFileProtector.Embed(Cover, new("x", data), Key).Bmp, Key).Data);
         Assert.Throws<InvalidOperationException>(() => BmpFileProtector.Embed(Cover, new("x", TestBmp.Data(capacity)), Key));
+    }
+
+    [Fact]
+    public void ReedSolomon_ExactFitWorks_OneMoreByteFails()
+    {
+        int capacity = BmpFileProtector.Capacity(300 * 200 * 3, Key.Codec, reedSolomon: true);
+        var data = TestBmp.Data(capacity - 1);
+        var stego = BmpFileProtector.Embed(Cover, new("x", data), Key, reedSolomon: true).Bmp;
+        Assert.Equal(data, BmpFileProtector.Extract(stego, Key).Data);
+        Assert.Throws<InvalidOperationException>(
+            () => BmpFileProtector.Embed(Cover, new("x", TestBmp.Data(capacity)), Key, reedSolomon: true));
+    }
+
+    [Fact]
+    public void ReedSolomon_RestoresDamagedImage()
+    {
+        var data = TestBmp.Data(100);
+        var stego = BmpFileProtector.Embed(Cover, new("x", data), Key, reedSolomon: true).Bmp;
+        for (int i = 54; i < stego.Length; i += 1000) stego[i] ^= 1;
+        Assert.Equal(data, BmpFileProtector.Extract(stego, Key).Data);
+    }
+
+    [Theory]
+    [InlineData(2, true)]
+    [InlineData(3, false)]
+    public void Salt_SurvivesLossOfTwoCopies(int lostCopies, bool readable)
+    {
+        var data = TestBmp.Data(20);
+        var stego = BmpFileProtector.Embed(Cover, new("x", data), Key).Bmp;
+        // Копии соли занимают первые носители в порядке, который определяет только ключ.
+        var order = new Port.IndexPermutation(300 * 200 * 3, BmpFileProtector.OrderPassword(Key, "salt"));
+        for (int i = 0; i < lostCopies * 16 * carriersPerByte; i++)
+            stego[54 + order.Map(i)] ^= 1; // ширина 300 кратна 4: выравнивания в строках нет
+        if (readable)
+            Assert.Equal(data, BmpFileProtector.Extract(stego, Key).Data);
+        else
+            Assert.Throws<ProtectionIntegrityException>(() => BmpFileProtector.Extract(stego, Key));
+    }
+
+    [Fact]
+    public void SameInput_GivesDifferentCarrierOrder()
+    {
+        var secret = new HiddenFile("x", TestBmp.Data(100));
+        var changed = Enumerable.Range(0, 2).Select(_ => BmpFileProtector.Embed(Cover, secret, Key).Bmp)
+            .Select(bmp => Enumerable.Range(0, bmp.Length).Where(i => bmp[i] != Cover[i]).ToHashSet()).ToArray();
+        int common = changed[0].Count(changed[1].Contains);
+        Assert.True(common < changed[0].Count / 4, $"Совпало {common} из {changed[0].Count} изменённых байтов.");
     }
 
     [Fact]
@@ -70,5 +117,19 @@ public abstract class BmpFileProtectorTests(string alphabet, int carriersPerByte
         for (int i = 54; i < stego.Length; i += 7) stego[i] ^= 1;
         Assert.Throws<ProtectionIntegrityException>(() => BmpFileProtector.Extract(stego, Key));
         Assert.Throws<ProtectionIntegrityException>(() => BmpFileProtector.Extract(TestBmp.Create(10, 10), Key));
+    }
+}
+
+public class FirstVersionTests
+{
+    /// <summary>Data/v1.bmp создан первой версией программы, в которой соли ещё не было.</summary>
+    [Fact]
+    public void ImageWithoutSalt_IsStillReadable()
+    {
+        var data = Path.Combine(AppContext.BaseDirectory, "Data");
+        var key = ProtectionKeyFile.LoadKey(Path.Combine(data, "v1-key.json"));
+        var hidden = BmpFileProtector.Extract(File.ReadAllBytes(Path.Combine(data, "v1.bmp")), key);
+        Assert.Equal("old.txt", hidden.Name);
+        Assert.Equal("Создано первой версией", System.Text.Encoding.UTF8.GetString(hidden.Data));
     }
 }

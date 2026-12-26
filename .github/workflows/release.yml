@@ -1,9 +1,13 @@
 name: release
 
-# Собирает архивы программы и публикует релиз при отправке тега вида v1.0.0.
+# Собирает архивы программы и проверяет их на Windows. После публикации релиза с тегом вида v1.0.0
+# добавляет в него архивы и описание.
 on:
+  release:
+    types: [published]
   push:
-    tags: ['v*']
+    branches: [main]
+    paths: ['src/**', 'docs/ConsoleProgram.md', '.github/release-notes.md', '.github/workflows/release.yml']
 
 permissions:
   contents: write
@@ -28,7 +32,7 @@ jobs:
 
       - name: Publish
         run: |
-          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'release') { "$env:GITHUB_REF_NAME".TrimStart('v') } else { '0.0.0' }
           dotnet publish $env:PROJECT -c Release -o out/win-x64 -r win-x64 --self-contained -p:Version=$version -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none
           if ($LASTEXITCODE) { exit 1 }
           dotnet publish $env:PROJECT -c Release -o out/portable -p:Version=$version -p:UseAppHost=false -p:DebugType=none
@@ -60,7 +64,16 @@ jobs:
           Check AssociativeBmpSteganography-win-x64.zip { .\AssociativeBmpSteganography.exe @args }
           Check AssociativeBmpSteganography-portable.zip { dotnet AssociativeBmpSteganography.dll @args }
 
-      - name: Create release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives
+          path: '*.zip'
+
+      - name: Upload to release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME (Get-Item *.zip) --verify-tag --title "AssociativeBmpSteganography $env:GITHUB_REF_NAME" --notes-file .github/release-notes.md
+        run: |
+          gh release upload $env:GITHUB_REF_NAME (Get-Item *.zip) --clobber
+          if ($LASTEXITCODE) { exit 1 }
+          gh release edit $env:GITHUB_REF_NAME --notes-file .github/release-notes.md

@@ -4,14 +4,15 @@
 
 ## Установка
 
-Скачайте архив со страницы [Releases](https://github.com/CSharpCooking/AssociativeBmpSteganography/releases):
+Скачайте программу со страницы [Releases](https://github.com/CSharpCooking/AssociativeBmpSteganography/releases):
 
-| Архив | Кому подходит |
+| Файл | Кому подходит |
 |---|---|
-| `AssociativeBmpSteganography-win-x64.zip` | Windows 10 и 11, 64 бита. Устанавливать .NET не нужно. |
+| `AssociativeBmpSteganography.exe` | Windows 10 и 11, 64 бита. Одна программа, устанавливать .NET не нужно. |
+| `AssociativeBmpSteganography-win-x64.zip` | То же с этим описанием и картинкой `MonaLisa.bmp` для пробы. |
 | `AssociativeBmpSteganography-portable.zip` | Windows, Linux, macOS. Нужен [.NET 8 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0). |
 
-1. Распакуйте архив в отдельную папку.
+1. Положите exe в отдельную папку или распакуйте в неё архив.
 2. Откройте в ней терминал: в Проводнике щёлкните папку правой кнопкой и выберите «Открыть в Терминале».
    Двойной щелчок по файлу программы не подойдёт: окно сразу закроется.
 3. Проверьте запуск:
@@ -20,6 +21,8 @@
    .\AssociativeBmpSteganography.exe info --in MonaLisa.bmp
    ```
 
+   Если вы скачали только exe, вместо `MonaLisa.bmp` укажите свою картинку BMP.
+
 Программа не подписана, поэтому Windows может показать предупреждение SmartScreen при первом запуске.
 
 В переносимом варианте вместо `.\AssociativeBmpSteganography.exe` пишите
@@ -27,7 +30,7 @@
 
 ## Быстрый пример
 
-Картинка `MonaLisa.bmp` лежит в архиве. Файл `secret.txt` создайте сами, подойдёт любой.
+Картинка `MonaLisa.bmp` лежит в архивах, вместо неё подойдёт любая картинка BMP. Файл `secret.txt` создайте сами, подойдёт любой.
 
 ```powershell
 # 1. Создать ключ (один раз)

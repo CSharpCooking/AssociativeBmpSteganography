@@ -2,12 +2,13 @@
 
 **[Описание работы с программой](https://github.com/CSharpCooking/AssociativeBmpSteganography/blob/main/docs/ConsoleProgram.md)** (есть и в архивах, файл `ConsoleProgram.md`)
 
-| Архив | Кому подходит |
+| Файл | Кому подходит |
 |---|---|
-| `AssociativeBmpSteganography-win-x64.zip` | Windows 10 и 11, 64 бита. Устанавливать .NET не нужно |
+| `AssociativeBmpSteganography.exe` | Windows 10 и 11, 64 бита. Одна программа без распаковки, устанавливать .NET не нужно |
+| `AssociativeBmpSteganography-win-x64.zip` | Та же программа с описанием и картинкой `MonaLisa.bmp` для пробы |
 | `AssociativeBmpSteganography-portable.zip` | Windows, Linux, macOS с установленным .NET 8 Runtime |
 
-Быстрый старт в папке с программой:
+Быстрый старт в терминале, открытом в папке с программой (двойной щелчок не подойдёт):
 
 ```powershell
 .\AssociativeBmpSteganography.exe keygen --key my.key.json --etalons 256

@@ -5,6 +5,9 @@
 дихотомический ключ-маска).
 
 Проект воссоздан по LINQPad-скрипту [docs/AssocStegoBmp.linq](docs/AssocStegoBmp.linq).
+Вариант скрипта для 256 эталонов: [docs/AssocStegoBmp_256.linq](docs/AssocStegoBmp_256.linq).
+Он скрывает файл в картинке и хранит маски в файле ключа, но без гаммы, HMAC и сжатия, поэтому
+файлы скрипта и консольной программы взаимно не читаются.
 
 ## Принцип
 
@@ -93,6 +96,7 @@ src/AssociativeBmp/                 носители BMP, перестановк
 src/AssociativeBmpSteganography/    консольная программа
 tests/                              тесты и классы скрипта для сверки
 docs/AssocStegoBmp.linq             исходный скрипт
+docs/AssocStegoBmp_256.linq         скрипт для 256 эталонов
 experiments/q256/                   эксперимент для 256 эталонов, обоснование длины 255 бит
 ```
 

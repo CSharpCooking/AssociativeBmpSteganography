@@ -134,4 +134,28 @@ experiments/q256/                   эксперимент для 256 этало
   затруднять обнаружение, но не доказывают его невозможность.
 * Не публикуйте исходное изображение: сравнение с ним выдаёт факт встраивания.
 
-Лицензия GPL-3.0.
+## Цитирование
+
+Если вы используете этот код или метод ассоциативной защиты в своей работе, пожалуйста, сошлитесь на статью:
+
+> Raikhlin, V.; Gibadullin, R.; Boyko, A. The Influence of the Form of Digital Etalons on the Effectiveness
+> of Associative Security. *Computers* **2026**, *15*, 167. https://doi.org/10.3390/computers15030167
+
+```bibtex
+@article{raikhlin2026etalons,
+  author  = {Raikhlin, Vadim and Gibadullin, Ruslan and Boyko, Alexey},
+  title   = {The Influence of the Form of Digital Etalons on the Effectiveness of Associative Security},
+  journal = {Computers},
+  year    = {2026},
+  volume  = {15},
+  number  = {3},
+  pages   = {167},
+  doi     = {10.3390/computers15030167}
+}
+```
+
+Это просьба, а не условие лицензии.
+
+## Лицензия
+
+[GPL-3.0](LICENSE).

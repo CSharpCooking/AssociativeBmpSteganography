@@ -87,7 +87,10 @@
 
 ## Запуск
 
-Нужен .NET SDK 8.
+Готовая программа для Windows: [Releases](https://github.com/CSharpCooking/AssociativeBmpSteganography/releases/latest).
+Как с ней работать: [docs/ConsoleProgram.md](docs/ConsoleProgram.md).
+
+Сборка из исходного кода (нужен .NET SDK 8):
 
 ```bash
 dotnet build -c Release
@@ -112,6 +115,7 @@ tests/                              тесты и классы скрипта д
 docs/AssocStegoBmp.linq             исходный скрипт
 docs/AssocStegoBmp_256.linq         скрипт для 256 эталонов
 docs/AssocStegoBmp_256.md           его подробное описание и пример с MonaLisa.bmp
+docs/ConsoleProgram.md              описание работы с консольной программой
 experiments/q256/                   эксперимент для 256 эталонов, обоснование длины 255 бит
 ```
 

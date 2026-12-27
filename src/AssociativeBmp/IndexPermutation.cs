@@ -5,7 +5,7 @@ namespace AssociativeBmp;
 
 /// <summary>
 /// Ключевая перестановка номеров носителей {0..n-1} без массива в памяти: сеть Фейстеля
-/// с блужданием по циклу. Алгоритм и константы совпадают с AssocStegoBmp.linq.
+/// с блужданием по циклу.
 /// </summary>
 public sealed class IndexPermutation
 {
@@ -17,7 +17,7 @@ public sealed class IndexPermutation
     private readonly uint _mask;
     private readonly ulong[] _roundKeys = new ulong[Rounds];
 
-    /// <param name="salt">Соль для вывода ключей раундов; без неё берётся постоянная соль скрипта.</param>
+    /// <param name="salt">Соль для вывода ключей раундов; без неё берётся постоянная.</param>
     public IndexPermutation(int count, string password, byte[]? salt = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);

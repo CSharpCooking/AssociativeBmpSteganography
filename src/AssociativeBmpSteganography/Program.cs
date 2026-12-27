@@ -26,6 +26,12 @@ static int Run(string[] args)
     var options = ParseOptions(args[1..]);
     string Option(string name) =>
         options.TryGetValue(name, out var value) ? value : throw new ArgumentException($"Не задан параметр --{name}.");
+    bool Switch(string name) => options.GetValueOrDefault(name, "off") switch
+    {
+        "on" => true,
+        "off" => false,
+        var other => throw new ArgumentException($"Параметр --{name}: on или off, а не {other}."),
+    };
 
     // Пароль берётся только из переменной окружения: параметры видны в списке процессов.
     var password = Environment.GetEnvironmentVariable(PasswordEnv);
@@ -73,14 +79,9 @@ static int Run(string[] args)
                 "replacement" => CarrierMode.Replacement,
                 var other => throw new ArgumentException($"Неизвестный режим: {other}."),
             };
-            var reedSolomon = options.GetValueOrDefault("reed-solomon", "off") switch
-            {
-                "on" => true,
-                "off" => false,
-                var other => throw new ArgumentException($"Код Рида–Соломона: on или off, а не {other}."),
-            };
             var result = BmpFileProtector.Embed(File.ReadAllBytes(Option("in")),
-                new HiddenFile(Path.GetFileName(data), File.ReadAllBytes(data)), key, mode, reedSolomon);
+                new HiddenFile(Path.GetFileName(data), File.ReadAllBytes(data)), key, mode,
+                reedSolomon: Switch("reed-solomon"), gamma: Switch("gamma"));
             File.WriteAllBytes(output, result.Bmp);
             Console.WriteLine($"Файл {data} скрыт в изображении {output}. Изменено {result.ChangedCount} байт цвета из " +
                               $"{result.CarrierCount} ({100.0 * result.ChangedCount / result.CarrierCount:F3} %).");
@@ -115,12 +116,12 @@ static Dictionary<string, string> ParseOptions(string[] args)
 static int Usage()
 {
     Console.WriteLine("""
-        Ассоциативная защита файлов с внедрением в BMP
+        Ассоциативная стеганография: скрытие файлов в BMP
 
           keygen  --key secret.key.json [--etalons 16|256]
           info    --in cover.bmp
           embed   --key secret.key.json --in cover.bmp --data secret.txt --out stego.bmp
-                  [--mode matching|replacement] [--reed-solomon on|off]
+                  [--mode matching|replacement] [--gamma on|off] [--reed-solomon on|off]
           extract --key secret.key.json --in stego.bmp --out restored.txt
 
         Пароль файла ключа (необязательно): переменная ASSOCIATIVE_KEY_PASSWORD.

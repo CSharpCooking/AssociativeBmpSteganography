@@ -17,13 +17,14 @@ public sealed record EmbedResult(byte[] Bmp, int CarrierCount, int ChangedCount)
 /// <list type="number">
 /// <item>случайная соль (16 байт) в 5 копиях, в места, которые определяет только ключ;</item>
 /// <item>длина сообщения (4 байта) в 5 копиях;</item>
-/// <item>сообщение: гамма(признак сжатия, длина имени, имя, данные) | HMAC-SHA256 (32), при желании с кодом Рида–Соломона.</item>
+/// <item>сообщение: признак сжатия, длина имени, имя, данные | HMAC-SHA256 (32).</item>
 /// </list>
 /// </summary>
 /// <remarks>
 /// Порядок обхода носителей для длины и сообщения выводится из ключа и соли, поэтому он разный для каждого
 /// изображения. Каждый байт соли и длины восстанавливается голосованием: ошибки в двух копиях из пяти не мешают.
-/// Соль служит и начальным значением счётчика гаммы. Этого слоя в AssocStegoBmp.linq нет.
+/// По желанию на сообщение накладывается гамма AES-256-CTR (соль служит начальным значением счётчика)
+/// и добавляется код Рида–Соломона. Признаки того и другого записаны в старших битах длины.
 /// </remarks>
 public static class BmpFileProtector
 {
@@ -32,7 +33,11 @@ public static class BmpFileProtector
     private const int HeaderLength = 4;
     private const int MacLength = 32;
     private const int PrefixLength = 3; // признак сжатия (1), длина имени (2)
-    private const uint ReedSolomonFlag = 0x80000000; // старший бит длины
+
+    // Старшие биты длины. Версия 1.0.0 накладывала гамму всегда и второго признака не знала,
+    // поэтому он отмечает отсутствие гаммы: так её изображения остаются читаемыми.
+    private const uint ReedSolomonFlag = 0x80000000;
+    private const uint NoGammaFlag = 0x40000000;
 
     /// <summary>Сколько байт (имя и данные после сжатия) помещается в изображение.</summary>
     public static int Capacity(int carrierCount, AssociativeCodec codec, bool reedSolomon = false) =>
@@ -48,8 +53,9 @@ public static class BmpFileProtector
     private static int CarriersPerByte(AssociativeCodec codec) => codec.SymbolsPerByte * codec.EtalonLength;
 
     /// <param name="reedSolomon">Добавить код Рида–Соломона. При извлечении он определяется сам.</param>
+    /// <param name="gamma">Зашифровать сообщение гаммой AES-256-CTR. При извлечении определяется само.</param>
     public static EmbedResult Embed(byte[] bmp, HiddenFile file, ProtectionKey key,
-        CarrierMode mode = CarrierMode.Matching, bool reedSolomon = false)
+        CarrierMode mode = CarrierMode.Matching, bool reedSolomon = false, bool gamma = false)
     {
         var name = Encoding.UTF8.GetBytes(file.Name);
         if (name.Length > ushort.MaxValue)
@@ -73,8 +79,9 @@ public static class BmpFileProtector
         BinaryPrimitives.WriteUInt16LittleEndian(body[1..], (ushort)name.Length);
         name.CopyTo(body[PrefixLength..]);
         data.CopyTo(body[(PrefixLength + name.Length)..]);
-        key.ApplyGamma(salt, body);
-        Mac(key, DataPurpose, salt, body).CopyTo(message.AsSpan(^MacLength));
+        if (gamma)
+            key.ApplyGamma(salt, body);
+        Mac(key, gamma ? GammaDataPurpose : PlainDataPurpose, salt, body).CopyTo(message.AsSpan(^MacLength));
 
         var stego = new AssocStegoBmp(key.Codec);
         int position = 0;
@@ -83,7 +90,8 @@ public static class BmpFileProtector
         carrier.SetMessageOrder(position, OrderPassword(key, "message"), salt);
 
         var header = new byte[HeaderLength];
-        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)message.Length | (reedSolomon ? ReedSolomonFlag : 0));
+        BinaryPrimitives.WriteUInt32BigEndian(header, (uint)message.Length |
+            (reedSolomon ? ReedSolomonFlag : 0) | (gamma ? 0 : NoGammaFlag));
         for (int i = 0; i < Copies; i++)
             stego.Write(carrier, header, ref position);
         stego.Write(carrier, reedSolomon ? ReedSolomon.Encode(message) : message, ref position);
@@ -111,14 +119,15 @@ public static class BmpFileProtector
 
         uint value = BinaryPrimitives.ReadUInt32BigEndian(header);
         bool reedSolomon = (value & ReedSolomonFlag) != 0;
-        uint length = value & ~ReedSolomonFlag;
+        bool gamma = (value & NoGammaFlag) == 0;
+        uint length = value & ~(ReedSolomonFlag | NoGammaFlag);
         if (length > MessageCapacity(carrier.CarrierCount, key.Codec, reedSolomon))
             return null;
 
         var message = reedSolomon
             ? ReedSolomon.Decode(stego.Read(carrier, ReedSolomon.EncodedLength((int)length), ref position), out _, out _)
             : stego.Read(carrier, (int)length, ref position);
-        return Open(key, DataPurpose, salt, message);
+        return Open(key, gamma ? GammaDataPurpose : PlainDataPurpose, gamma, salt, message);
     }
 
     /// <summary>Читает изображения первой версии программы: без соли, Nonce (16) стоит в начале сообщения.</summary>
@@ -126,12 +135,12 @@ public static class BmpFileProtector
     {
         var carrier = new BmpPixelCarrier(bmp, Convert.ToHexString(Mac(key, "associative-bmp/2 carriers", [], [])));
         return new AssocStegoBmp(key.Codec).TryExtract(carrier, out var message) && message.Length >= SaltLength
-            ? Open(key, "associative-bmp/2 data", message[..SaltLength], message[SaltLength..])
+            ? Open(key, "associative-bmp/2 data", true, message[..SaltLength], message[SaltLength..])
             : null;
     }
 
     /// <summary>Проверяет HMAC, снимает гамму и сжатие; null, если HMAC не сошёлся.</summary>
-    private static HiddenFile? Open(ProtectionKey key, string purpose, byte[] salt, byte[] message)
+    private static HiddenFile? Open(ProtectionKey key, string purpose, bool gamma, byte[] salt, byte[] message)
     {
         if (message.Length < PrefixLength + MacLength ||
             !CryptographicOperations.FixedTimeEquals(
@@ -139,7 +148,8 @@ public static class BmpFileProtector
             return null;
 
         var body = message[..^MacLength];
-        key.ApplyGamma(salt, body);
+        if (gamma)
+            key.ApplyGamma(salt, body);
         int dataStart = PrefixLength + BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(1));
         var data = body[dataStart..];
         return new HiddenFile(Encoding.UTF8.GetString(body[PrefixLength..dataStart]), body[0] == 1 ? Decompress(data) : data);
@@ -162,7 +172,9 @@ public static class BmpFileProtector
         return result;
     }
 
-    private const string DataPurpose = "associative-bmp/3 data";
+    // Разные назначения HMAC: подмена признака гаммы обнаруживается так же, как подмена данных.
+    private const string GammaDataPurpose = "associative-bmp/3 data";
+    private const string PlainDataPurpose = "associative-bmp/3 plain data";
 
     /// <summary>Из чего выводится порядок обхода: своё значение для соли и для остальных данных.</summary>
     internal static string OrderPassword(ProtectionKey key, string part) =>

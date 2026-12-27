@@ -100,6 +100,30 @@ public abstract class BmpFileProtectorTests(string alphabet, int carriersPerByte
         Assert.True(common < changed[0].Count / 4, $"Совпало {common} из {changed[0].Count} изменённых байтов.");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Gamma_IsOptionalAndDetected(bool gamma, bool reedSolomon)
+    {
+        var secret = new HiddenFile("имя.bin", TestBmp.Data(100));
+        var stego = BmpFileProtector.Embed(Cover, secret, Key, reedSolomon: reedSolomon, gamma: gamma).Bmp;
+        var restored = BmpFileProtector.Extract(stego, Key);
+        Assert.Equal(secret.Name, restored.Name);
+        Assert.Equal(secret.Data, restored.Data);
+
+        // Сообщение в том виде, в котором оно лежит в изображении.
+        var carrier = new Port.BmpPixelCarrier(stego, BmpFileProtector.OrderPassword(Key, "salt"));
+        var raw = new Port.AssocStegoBmp(Key.Codec);
+        int position = 0;
+        var salt = raw.Read(carrier, 5 * 16, ref position)[..16];
+        carrier.SetMessageOrder(position, BmpFileProtector.OrderPassword(Key, "message"), salt);
+        raw.Read(carrier, 5 * 4, ref position);
+        bool isOpen = raw.Read(carrier, 150, ref position).AsSpan().IndexOf(secret.Data) >= 0;
+        Assert.Equal(!gamma, isOpen);
+    }
+
     [Fact]
     public void EmptyAndCompressibleData()
     {
@@ -120,16 +144,18 @@ public abstract class BmpFileProtectorTests(string alphabet, int carriersPerByte
     }
 }
 
-public class FirstVersionTests
+public class PreviousVersionsTests
 {
-    /// <summary>Data/v1.bmp создан первой версией программы, в которой соли ещё не было.</summary>
-    [Fact]
-    public void ImageWithoutSalt_IsStillReadable()
+    /// <summary>v1.bmp создан до появления соли, v1.0.0.bmp выпуском 1.0.0 (соль и гамма).</summary>
+    [Theory]
+    [InlineData("v1.bmp", "old.txt", "Создано первой версией")]
+    [InlineData("v1.0.0.bmp", "v100.txt", "Создано версией 1.0.0")]
+    public void OldImages_AreStillReadable(string image, string name, string text)
     {
         var data = Path.Combine(AppContext.BaseDirectory, "Data");
         var key = ProtectionKeyFile.LoadKey(Path.Combine(data, "v1-key.json"));
-        var hidden = BmpFileProtector.Extract(File.ReadAllBytes(Path.Combine(data, "v1.bmp")), key);
-        Assert.Equal("old.txt", hidden.Name);
-        Assert.Equal("Создано первой версией", System.Text.Encoding.UTF8.GetString(hidden.Data));
+        var hidden = BmpFileProtector.Extract(File.ReadAllBytes(Path.Combine(data, image)), key);
+        Assert.Equal(name, hidden.Name);
+        Assert.Equal(text, System.Text.Encoding.UTF8.GetString(hidden.Data));
     }
 }
